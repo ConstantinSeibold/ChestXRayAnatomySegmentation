@@ -130,7 +130,14 @@ def main(argv=None) -> int:
                                             "CXAS landmarks_v1", _version(),
                                             min_confidence=a.landmark_min_confidence,
                                             measurements=measures, units=UNITS)
-            json.dump({"input": os.path.abspath(f), "view": view, "dicom_view_position": str(ds.get("ViewPosition", "")),
+            window = {}
+            try:
+                from .file_io import dicom_to_unit_array
+                dicom_to_unit_array(pydicom.dcmread(f), info=window)
+            except Exception:
+                pass
+            json.dump({"input": os.path.abspath(f), "view": view,
+                       "dicom_window_ignored": bool(window.get("voi_ignored", False)), "dicom_view_position": str(ds.get("ViewPosition", "")),
                        "model": a.model, "cxas_version": _version(), "seg": seg_path, "landmarks_sr": sr_path,
                        "structures": scores, "spacing": spacing,
                        "measurements": {k: (None if v != v else v) for k, v in measures.items()},

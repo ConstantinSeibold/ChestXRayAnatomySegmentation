@@ -18,22 +18,41 @@ from cxas.io_utils.create_annotations import (
 )
 from cxas.io_utils.mask_to_coco import toBox, mask_to_annotation
 from pathlib import Path
+import warnings
 import pydicom
 from pydicom.pixels import apply_modality_lut, apply_voi_lut
 
 
-def dicom_to_unit_array(ds, array: np.ndarray = None) -> np.ndarray:
+# A header window (VOI LUT or WindowCenter/Width) that maps at least this share of the pixels onto its lowest
+# or highest value is taken as wrong for the image and ignored. Seen on digitised films whose header carries a
+# CT lung window (WindowCenter -600, WindowWidth 1600): applied, the radiograph is white, and no structure,
+# landmark or view can be read from it. A real radiograph keeps far more than 5 % of its pixels inside its window.
+VOI_CLIPPED_SHARE = 0.95
+
+
+def _clipped_share(array: np.ndarray) -> float:
+    lo, hi = float(array.min()), float(array.max())
+    if hi <= lo:
+        return 1.0
+    return float(np.mean((array <= lo) | (array >= hi)))
+
+
+def dicom_to_unit_array(ds, array: np.ndarray = None, info: dict = None) -> np.ndarray:
     """
     Convert a single-frame DICOM radiograph to a float32 array in [0, 1].
 
     Applies the modality LUT (rescale slope/intercept) and the VOI LUT or
     window stored in the header, inverts MONOCHROME1 images so that bone
-    appears bright, and min-max scales the result.
+    appears bright, and min-max scales the result. A header window that
+    clips nearly the whole image (``VOI_CLIPPED_SHARE``) is ignored with a
+    warning, and the image is min-max scaled from its modality values.
 
     Args:
         ds (pydicom.Dataset): DICOM dataset.
         array (np.ndarray, optional): Pixel data with the modality LUT already
             applied, for transfer syntaxes pydicom cannot decode.
+        info (dict, optional): filled with ``voi_ignored`` (bool) and
+            ``voi_clipped_share`` (share of pixels the header window clipped).
 
     Returns:
         np.ndarray: 2D float32 array in [0, 1].
@@ -41,8 +60,21 @@ def dicom_to_unit_array(ds, array: np.ndarray = None) -> np.ndarray:
     if array is None:
         array = apply_modality_lut(ds.pixel_array, ds)
     assert array.ndim == 2, f"expected a single-frame grayscale image, got {array.shape}"
-    array = apply_voi_lut(array, ds, index=0)
-    array = array.astype(np.float32)
+    windowed = apply_voi_lut(array, ds, index=0)
+    ignored, share = False, None
+    if windowed is not array:
+        share = _clipped_share(np.asarray(windowed))
+        if share >= VOI_CLIPPED_SHARE and _clipped_share(np.asarray(array)) < VOI_CLIPPED_SHARE:
+            warnings.warn(
+                f"The DICOM window of {getattr(ds, 'SOPInstanceUID', 'this image')} clips {share:.0%} of the "
+                "pixels; it is ignored and the image is scaled from its own range.")
+            ignored = True
+        else:
+            array = windowed
+    if info is not None:
+        info["voi_ignored"] = ignored
+        info["voi_clipped_share"] = share
+    array = np.asarray(array).astype(np.float32)
     if ds.get("PhotometricInterpretation", "") == "MONOCHROME1":
         array = array.max() - array
     array = array - array.min()
@@ -290,7 +322,8 @@ class FileLoader:
             # compressed transfer syntax without a pydicom decoder: SimpleITK
             # decodes it and applies the rescale slope/intercept
             pixels = sitk.GetArrayFromImage(sitk.ReadImage(image_path))[0]
-        array_view = dicom_to_unit_array(ds, pixels)[None]
+        window = {}
+        array_view = dicom_to_unit_array(ds, pixels, info=window)[None]
         orig_file_size = array_view.shape[-2:]
         tensor = torch.tensor(array_view).float()
         tensor = torch.cat([tensor, tensor, tensor], 0)
@@ -303,6 +336,7 @@ class FileLoader:
             "filename": image_path,
             "file_size": orig_file_size,
             "view": view_of_dicom(ds),
+            "voi_ignored": window.get("voi_ignored", False),
             "spacing": physical_spacing(ds),
         }
 
